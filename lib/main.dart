@@ -15,7 +15,6 @@ import 'dart:ui' as ui show Image;
 import 'flight.dart';
 import 'flight_scene.dart';
 import 'memories.dart';
-import 'render/spike.dart';
 import 'story.dart';
 
 const gameChannel = MethodChannel('skyglide/game');
@@ -28,10 +27,6 @@ const navy = Color(0xff123b49),
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
-  if (const bool.fromEnvironment('SKYGLIDE_SPIKE')) {
-    runApp(const SpikeApp());
-    return;
-  }
   final saved =
       await gameChannel.invokeMapMethod<String, dynamic>('read') ?? {};
   final art = await FlightArt.load();
