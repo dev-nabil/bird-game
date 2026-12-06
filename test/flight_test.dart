@@ -68,7 +68,7 @@ void main() {
   test(
     'all levels remain reachable, shrink gaps and increase speed within limits',
     () {
-      final f = Flight(random: math.Random(23));
+      final f = Flight(random: math.Random(23), bosses: false);
       final firstSpeed = f.speed, firstGap = f.opening;
       final promotions = <(int, int)>[];
       for (var i = 0; i < 14000 && f.score < 55; i++) {

@@ -24,7 +24,7 @@ void main() {
     expect(short.revive(), isFalse);
     expect(short.featherBalance, 49);
 
-    final f = Flight(featherBalance: 100)..score = 157;
+    final f = Flight(featherBalance: 100, bosses: false)..score = 157;
     expect(f.revive(), isFalse);
     for (final remaining in [50, 0]) {
       final gate = crashIntoGate(f);
@@ -85,6 +85,7 @@ void main() {
         await tester.pumpWidget(
           MaterialApp(
             home: Skyglide(
+              storyProgress: 1,
               art: art,
               samples: motion.stream,
               best: 0,

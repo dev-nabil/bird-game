@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'boss.dart';
 import 'courses.dart';
 
 class Gate {
@@ -52,10 +53,8 @@ class Gate {
   }
 
   bool touchesBird(double y, double aspect) {
-    if (hasOrb) {
-      final dx = (Flight.birdX - orbX) / (Flight.birdRadiusX + orbRadius);
-      final dy = (y - orbY) / (Flight.birdRadiusY + orbRadius * aspect);
-      if (dx * dx + dy * dy < 1) return true;
+    if (hasOrb && Flight.touchesCircle(orbX, orbY, orbRadius, y, aspect)) {
+      return true;
     }
     final top = center - gap / 2, bottom = center + gap / 2;
     final high = y - Flight.birdRadiusY, low = y + Flight.birdRadiusY;
@@ -78,7 +77,7 @@ class Gate {
 }
 
 class Flight {
-  Flight({math.Random? random, this.featherBalance = 0})
+  Flight({math.Random? random, this.featherBalance = 0, this.bosses = true})
     : random = random ?? math.Random() {
     gates.add(Gate(.98, .5, opening));
   }
@@ -92,16 +91,58 @@ class Flight {
   final List<Gate> gates = [];
   int score = 0, feathers = 0;
   int featherBalance;
+  bool bosses;
+  BossFight? fight;
+  int bossesBeaten = 0, spawnedGates = 1, _creditedKills = 0;
+  int get nextBossScore => (5 * (bossesBeaten + 1) - 1) * pointsPerLevel;
+  static bool touchesCircle(
+    double x,
+    double y,
+    double radius,
+    double birdY,
+    double aspect,
+  ) {
+    final dx = (birdX - x) / (birdRadiusX + radius);
+    final dy = (birdY - y) / (birdRadiusY + radius * aspect);
+    return dx * dx + dy * dy < 1;
+  }
+
+  void summonBoss() {
+    if (fight != null || crashed) return;
+    gates.clear();
+    boostHeld = false;
+    _creditedKills = 0;
+    fight = BossFight(bossesBeaten + 1, random, now: age);
+  }
+
+  bool useEgg(EggType type) {
+    final battle = fight;
+    if (battle == null || !battle.use(type)) return false;
+    _creditKills(battle);
+    return true;
+  }
+
+  void _creditKills(BossFight battle) {
+    final earned = battle.killed - _creditedKills;
+    feathers += earned;
+    featherBalance += earned;
+    _creditedKills = battle.killed;
+  }
+
   double y = .5, target = .5, verticalSpeed = 0, distance = 0, age = 0;
   Gate? _crashGate;
-  bool get crashed => _crashGate != null;
+  bool get crashed => _crashGate != null || fight?.hearts == 0;
   bool get canRevive => crashed && featherBalance >= reviveCost;
 
   bool revive() {
     if (!canRevive) return false;
     featherBalance -= reviveCost;
     // Keep the world at impact. Only the obstacle already touching the bird is safe.
-    _crashGate!.deflected = true;
+    if (fight case final battle?) {
+      battle.reviveClear();
+    } else {
+      _crashGate!.deflected = true;
+    }
     _crashGate = null;
     target = y;
     verticalSpeed = 0;
@@ -143,7 +184,7 @@ class Flight {
       final dt = math.min(remaining, 1 / 90);
       remaining -= dt;
       age += dt;
-      boost = boostHeld
+      boost = boostHeld && fight == null
           ? math.min(1, boost + dt * 3)
           : math.max(0, boost - dt * 4);
       skyFade = math.min(1, skyFade + dt / 1.3);
@@ -153,6 +194,29 @@ class Flight {
       y += change;
       final dx = speed * dt;
       distance += dx;
+      final battle = fight;
+      if (battle != null) {
+        final hit = battle.step(dt, birdY: y, aspect: aspect, now: age);
+        _creditKills(battle);
+        if (hit > 0) {
+          if (hasShield) {
+            moonCharge = 0;
+            lastShieldBreak = age;
+          } else {
+            battle.hearts--;
+          }
+        }
+        if (battle.phase == FightPhase.defeated &&
+            age - battle.phaseAt >= battle.outro) {
+          bossesBeaten++;
+          featherBalance += battle.spec.reward;
+          feathers += battle.spec.reward;
+          fight = null;
+          gates.add(Gate(1.04, .5, opening, course: course));
+          spawnedGates++;
+        }
+        continue;
+      }
       for (final gate in gates) {
         gate.advance(dx, dt, boost: boost);
         if (!gate.deflected && gate.touchesBird(y, aspect)) {
@@ -185,20 +249,26 @@ class Flight {
           lastPass = age;
         }
       }
-      final last = gates.last;
-      final chapter = course;
-      final beat = chapter == last.course ? last.beat + 1 : 0;
-      final interval = switch (chapter) {
-        Course.echo => beat.isOdd ? .45 : .80,
-        Course.ribbon => beat % 3 == 0 ? .89 : .47,
-        _ => spacing,
-      };
-      if (last.x < 1.08 - interval) _spawn(last, chapter, beat, interval);
-      if (gates.first.x + gateWidth < -.04) gates.removeAt(0);
+      if (!bosses || spawnedGates < nextBossScore) {
+        final last = gates.last;
+        final chapter = course;
+        final beat = chapter == last.course ? last.beat + 1 : 0;
+        final interval = switch (chapter) {
+          Course.echo => beat.isOdd ? .45 : .80,
+          Course.ribbon => beat % 3 == 0 ? .89 : .47,
+          _ => spacing,
+        };
+        if (last.x < 1.08 - interval) _spawn(last, chapter, beat, interval);
+      }
+      if (gates.isNotEmpty && gates.first.x + gateWidth < -.04) {
+        gates.removeAt(0);
+      }
+      if (bosses && score >= nextBossScore && gates.isEmpty) summonBoss();
     }
   }
 
   void _spawn(Gate last, Course chapter, int beat, double interval) {
+    spawnedGates++;
     final shift = .09 + random.nextDouble() * (.075 + _gateDifficulty * .005);
     final sign = last.restCenter < .31
         ? 1.0

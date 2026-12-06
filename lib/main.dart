@@ -6,8 +6,17 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import 'courses.dart';
+import 'bird_book.dart';
+import 'boss.dart';
+import 'fight_scene.dart';
+
+import 'dart:ui' as ui show Image;
+
 import 'flight.dart';
 import 'flight_scene.dart';
+import 'memories.dart';
+import 'render/spike.dart';
+import 'story.dart';
 
 const gameChannel = MethodChannel('skyglide/game');
 const tiltChannel = EventChannel('skyglide/tilt');
@@ -19,6 +28,10 @@ const navy = Color(0xff123b49),
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
+  if (const bool.fromEnvironment('SKYGLIDE_SPIKE')) {
+    runApp(const SpikeApp());
+    return;
+  }
   final saved =
       await gameChannel.invokeMapMethod<String, dynamic>('read') ?? {};
   final art = await FlightArt.load();
@@ -37,12 +50,26 @@ Future<void> main() async {
         best: saved['best'] as int? ?? 0,
         featherBalance: saved['featherBalance'] as int? ?? 0,
         sound: saved['sound'] as bool? ?? true,
+        storyProgress: saved['storyProgress'] as int? ?? 0,
+        memoryProgress: saved['memoryProgress'] as int? ?? 0,
+        discoveredBirds:
+            (saved['discoveredBirds'] as List?)?.whereType<String>().toSet() ??
+            const {},
       ),
     ),
   );
 }
 
-enum Stage { title, calibrating, flying, paused, ended }
+enum Stage {
+  title,
+  opening,
+  calibrating,
+  flying,
+  discovery,
+  paused,
+  ended,
+  reunion,
+}
 
 TextStyle lettering(double size, {Color color = ivory, bool italic = true}) =>
     TextStyle(
@@ -62,10 +89,18 @@ class Skyglide extends StatefulWidget {
     required this.best,
     required this.sound,
     this.featherBalance = 0,
+    this.storyProgress = 0,
+    this.memoryProgress = 0,
+    this.discoveredBirds = const {},
   });
   final FlightArt art;
   final Stream<dynamic> samples;
   final int best, featherBalance;
+  final int storyProgress;
+
+  /// The latest guardian whose memory card has been shown, on any flight.
+  final int memoryProgress;
+  final Set<String> discoveredBirds;
   final bool sound;
   @override
   State<Skyglide> createState() => _SkyglideState();
@@ -77,6 +112,10 @@ class _SkyglideState extends State<Skyglide>
   late Flight flight = Flight(featherBalance: widget.featherBalance);
   late int best = widget.best;
   late bool sound = widget.sound;
+  late int storyProgress = widget.storyProgress;
+  late int memoryProgress = widget.memoryProgress;
+  late final Set<String> discoveredBirds = {...widget.discoveredBirds};
+  bool storyReplay = false;
   bool touch = false, newBest = false;
   String? sensorIssue;
   late final Ticker ticker;
@@ -91,7 +130,11 @@ class _SkyglideState extends State<Skyglide>
   final lastSample = Stopwatch(), calibratingFor = Stopwatch();
   int generation = 0;
   double neutralY = .5;
+  (BossFight?, FightPhase?, int?, int?, int?)? lastFightHud;
+  BossFight? memoryChimed;
+  double seenHurt = -10, seenKill = -10, seenBoom = -10, seenZap = -10;
   bool get live => stage == Stage.flying || stage == Stage.calibrating;
+  bool get watchingStory => stage == Stage.opening || stage == Stage.reunion;
 
   @override
   void initState() {
@@ -106,6 +149,24 @@ class _SkyglideState extends State<Skyglide>
     if (sound) send('cue', name);
   }
 
+  void cast(EggType type) {
+    final oldBalance = flight.featherBalance;
+    if (stage != Stage.flying || !flight.useEgg(type)) return;
+    if (type == EggType.ice) cue('ice');
+    if (flight.featherBalance != oldBalance) {
+      send('featherBalance', flight.featherBalance);
+    }
+  }
+
+  // Saves a run that beats the record. Runs at a crash and at every pause,
+  // so the record survives "home" and Android closing a paused app.
+  void saveBest() {
+    if (flight.score <= best) return;
+    best = flight.score;
+    newBest = true;
+    send('best', best);
+  }
+
   void update(Duration elapsed) {
     final dt = (elapsed - (previous ?? elapsed)).inMicroseconds / 1e6;
     previous = elapsed;
@@ -117,27 +178,85 @@ class _SkyglideState extends State<Skyglide>
     if (stage == Stage.flying) {
       final oldScore = flight.score, oldFeathers = flight.feathers;
       final oldShield = flight.hasShield, oldCourse = flight.course;
+      final oldWins = flight.bossesBeaten;
       flight.step(dt, aspect: MediaQuery.sizeOf(context).aspectRatio);
+      final battle = flight.fight;
+      final hud = (
+        battle,
+        battle?.phase,
+        battle?.hp,
+        battle?.hearts,
+        battle?.killed,
+      );
+      final fightChanged = hud != lastFightHud;
+      final previousFight = lastFightHud?.$1;
+      if (battle != null) {
+        if (battle != previousFight) {
+          if (discoveredBirds.add(battle.spec.kind.id)) {
+            send('discoverBird', battle.spec.kind.id);
+            disconnect();
+            saveBest();
+            stage = Stage.discovery;
+          } else {
+            cue('boss_roar');
+          }
+          seenHurt = seenKill = seenBoom = seenZap = -10;
+          // A memory not seen on an earlier flight gets a quiet moment.
+          if (memoryFor(battle.spec.number) != null &&
+              !memorySeen(battle.spec.number, memoryProgress)) {
+            battle.outro = memoryOutro;
+          }
+        }
+        if (battle.phase == FightPhase.defeated &&
+            lastFightHud?.$2 != battle.phase) {
+          cue('victory');
+        }
+        if (battle.phase == FightPhase.defeated &&
+            battle.outro >= memoryOutro &&
+            memoryChimed != battle &&
+            flight.age - battle.phaseAt >= memoryDelay) {
+          memoryChimed = battle;
+          cue('memory_chime');
+          rememberMemory(battle.spec.number);
+        }
+        if (seenKill != battle.lastKill) cue('chick_pop');
+        if (seenHurt != battle.lastHurt && oldShield == flight.hasShield) {
+          cue('hurt');
+        }
+        if (seenBoom != battle.lastBoom) cue('boom');
+        if (seenZap != battle.lastZap) cue('zap');
+        seenHurt = battle.lastHurt;
+        seenKill = battle.lastKill;
+        seenBoom = battle.lastBoom;
+        seenZap = battle.lastZap;
+      }
+      lastFightHud = hud;
       if (oldFeathers != flight.feathers) {
         send('featherBalance', flight.featherBalance);
+      }
+      if (oldWins < Course.crown.index &&
+          flight.bossesBeaten == Course.crown.index) {
+        saveBest();
+        rememberStory(2);
+        showFilm(StoryFilm.reunion);
+        return;
       }
       if (flight.crashed) {
         disconnect();
         cue('stop');
         setState(() {
           stage = Stage.ended;
-          newBest = flight.score > best;
-          if (newBest) {
-            best = flight.score;
-            send('best', best);
-          }
+          saveBest();
         });
       } else if (oldScore != flight.score ||
           oldFeathers != flight.feathers ||
-          oldShield != flight.hasShield) {
+          oldShield != flight.hasShield ||
+          fightChanged) {
         if (oldShield != flight.hasShield) {
           cue(flight.hasShield ? 'shield' : 'shatter');
-        } else if (oldFeathers != flight.feathers) {
+        } else if (oldFeathers != flight.feathers &&
+            previousFight == null &&
+            battle == null) {
           cue('feather');
         }
         if (oldScore != flight.score) {
@@ -155,9 +274,10 @@ class _SkyglideState extends State<Skyglide>
       steeringOrigin = event.localPosition;
       flight.steer(event.localPosition.dy / height);
     }
+    if (flight.fight != null) return;
     holdTimers[event.pointer] = Timer(const Duration(milliseconds: 180), () {
       holdTimers.remove(event.pointer);
-      if (stage != Stage.flying) return;
+      if (stage != Stage.flying || flight.fight != null) return;
       boostPointers.add(event.pointer);
       if (!flight.boostHeld) setState(() => flight.boostHeld = true);
     });
@@ -183,6 +303,7 @@ class _SkyglideState extends State<Skyglide>
   }
 
   void disconnect() {
+    if (watchingStory) send('storyAudio', 'stop');
     for (final timer in holdTimers.values) {
       timer.cancel();
     }
@@ -201,6 +322,11 @@ class _SkyglideState extends State<Skyglide>
   }
 
   void start({required bool useTouch, bool resume = false}) {
+    if (!resume && storyProgress == 0) {
+      touch = useTouch;
+      showFilm(StoryFilm.opening);
+      return;
+    }
     disconnect();
     if (!resume) flight = Flight(featherBalance: flight.featherBalance);
     neutralY = flight.y;
@@ -209,7 +335,8 @@ class _SkyglideState extends State<Skyglide>
     setState(() {
       touch = useTouch;
       stage = touch ? Stage.flying : Stage.calibrating;
-      newBest = false;
+      // A record set earlier in this run still counts after a resume.
+      if (!resume) newBest = false;
       sensorIssue = null;
     });
     send('awake', true);
@@ -267,6 +394,7 @@ class _SkyglideState extends State<Skyglide>
     setState(() {
       stage = Stage.paused;
       sensorIssue = issue;
+      saveBest();
     });
   }
 
@@ -285,8 +413,123 @@ class _SkyglideState extends State<Skyglide>
     start(useTouch: touch, resume: true);
   }
 
+  void finishDiscovery() {
+    if (stage != Stage.discovery) return;
+    cue('boss_roar');
+    start(useTouch: touch, resume: true);
+  }
+
+  Future<void> leaveDiscovery() async {
+    final leave = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('শুরুতে ফিরে যাবে?'),
+        content: const Text('এই পাখির কার্ড তোমার বইয়ে জমা হয়েছে।'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('পড়তে ফিরি'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('শুরুতে ফিরি'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && leave == true) home();
+  }
+
+  void rememberStory(int chapter) {
+    if (chapter <= storyProgress) return;
+    storyProgress = chapter;
+    send('storyProgress', chapter);
+  }
+
+  void rememberMemory(int guardian) {
+    if (guardian <= memoryProgress) return;
+    memoryProgress = guardian;
+    send('memoryProgress', guardian);
+  }
+
+  void showFilm(StoryFilm film, {bool replay = false}) {
+    disconnect();
+    storyReplay = replay;
+    setState(
+      () => stage = film == StoryFilm.opening ? Stage.opening : Stage.reunion,
+    );
+    send('awake', true);
+  }
+
+  void finishFilm() {
+    final opening = stage == Stage.opening;
+    if (!opening && stage != Stage.reunion) return;
+    rememberStory(opening ? 1 : 2);
+    if (storyReplay) {
+      home();
+    } else {
+      start(useTouch: touch, resume: !opening);
+    }
+  }
+
+  Future<void> replayStory() async {
+    final seen = memoriesSeen(memoryProgress);
+    if (storyProgress < 2 && seen == 0) {
+      showFilm(StoryFilm.opening, replay: true);
+      return;
+    }
+    final choice = await showModalBottomSheet<Object>(
+      context: context,
+      backgroundColor: deep,
+      builder: (ctx) => SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final f in StoryFilm.values)
+              if (f == StoryFilm.opening || storyProgress >= 2)
+                ListTile(
+                  textColor: ivory,
+                  iconColor: gold,
+                  leading: Icon(
+                    f == StoryFilm.opening
+                        ? Icons.auto_stories
+                        : Icons.home_rounded,
+                  ),
+                  title: Text(f == StoryFilm.opening ? storyTitle : 'ঘরে ফেরা'),
+                  onTap: () => Navigator.pop(ctx, f),
+                ),
+            if (seen > 0)
+              ListTile(
+                textColor: ivory,
+                iconColor: gold,
+                leading: const Icon(Icons.auto_awesome_outlined),
+                title: const Text('পথের স্মৃতি'),
+                trailing: Text(
+                  '${banglaDigits(seen)}/${banglaDigits(memories.length)}',
+                  style: const TextStyle(color: gold),
+                ),
+                onTap: () => Navigator.pop(ctx, memories),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (choice is StoryFilm) {
+      showFilm(choice, replay: true);
+    } else if (choice == memories) {
+      await showMemoryAlbum(context, widget.art, memoryProgress);
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (watchingStory) {
+      send(
+        'storyAudio',
+        state == AppLifecycleState.resumed ? 'resume' : 'pause',
+      );
+    }
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused) {
       pause();
@@ -427,6 +670,11 @@ class _SkyglideState extends State<Skyglide>
                     ),
                 ],
               ),
+              if (flight.fight case final battle? when !paused)
+                Text(
+                  '${battle.spec.kind.title} · বাকি ${(100 * battle.hp / battle.spec.hp).ceil()}%',
+                  style: const TextStyle(color: gold, fontSize: 16),
+                ),
               if (nextCourse != null)
                 Padding(
                   padding: const EdgeInsets.only(top: 10),
@@ -475,7 +723,47 @@ class _SkyglideState extends State<Skyglide>
 
   @override
   Widget build(BuildContext context) {
+    if (stage == Stage.discovery) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (popped, _) {
+          if (popped) return;
+          leaveDiscovery();
+        },
+        child: BirdCardPage(
+          bird: flight.fight!.spec.kind,
+          onFly: finishDiscovery,
+        ),
+      );
+    }
+    if (watchingStory) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (popped, result) {
+          if (!popped) home();
+        },
+        child: Scaffold(
+          backgroundColor: deep,
+          body: StoryCinema(
+            key: ValueKey(stage),
+            art: widget.art,
+            film: stage == Stage.opening
+                ? StoryFilm.opening
+                : StoryFilm.reunion,
+            onFinish: finishFilm,
+            onCue: (name) {
+              if (sound) send('storyCue', name);
+            },
+          ),
+        ),
+      );
+    }
     final title = stage == Stage.title;
+    final battle = flight.fight;
+    final recalling =
+        battle != null &&
+        battle.phase == FightPhase.defeated &&
+        battle.outro >= memoryOutro;
     final course = flight.course;
     final gatesIntoCourse =
         flight.score - (course.level - 1) * Flight.pointsPerLevel;
@@ -540,7 +828,9 @@ class _SkyglideState extends State<Skyglide>
                 if (stage == Stage.flying)
                   Positioned.fill(
                     child: Semantics(
-                      label: touch
+                      label: battle != null
+                          ? (touch ? 'টেনে চালান' : 'ফোন কাত করে চালান')
+                          : touch
                           ? 'টেনে চালান, চেপে ধরে বুস্ট দিন'
                           : 'চেপে ধরে বুস্ট দিন',
                       child: Listener(
@@ -562,39 +852,47 @@ class _SkyglideState extends State<Skyglide>
                         children: [
                           Expanded(
                             child: IgnorePointer(
-                              child: Wrap(
-                                spacing: 7,
-                                runSpacing: 4,
-                                children: [
-                                  if (title)
-                                    _Pill(
-                                      Icons.emoji_events_outlined,
-                                      'সেরা  $best',
-                                    )
-                                  else ...[
-                                    _Pill(
-                                      Icons.flag_outlined,
-                                      'গেট  ${flight.score}',
+                              child: battle != null && live && !recalling
+                                  ? _BossBar(battle)
+                                  : Wrap(
+                                      spacing: 7,
+                                      runSpacing: 4,
+                                      children: [
+                                        if (title)
+                                          _Pill(
+                                            Icons.emoji_events_outlined,
+                                            'সেরা  $best',
+                                          )
+                                        else ...[
+                                          _Pill(
+                                            Icons.flag_outlined,
+                                            'গেট  ${flight.score}',
+                                          ),
+                                          if (flight.inMoonValley)
+                                            _Pill(
+                                              flight.hasShield
+                                                  ? Icons.shield
+                                                  : Icons.nightlight_outlined,
+                                              flight.hasShield
+                                                  ? 'ঢাল প্রস্তুত'
+                                                  : 'ঢাল ${flight.moonCharge}/${Flight.shieldCost}',
+                                            ),
+                                        ],
+                                        _Pill(
+                                          Icons.eco_outlined,
+                                          '${flight.featherBalance}',
+                                        ),
+                                      ],
                                     ),
-                                    if (flight.inMoonValley)
-                                      _Pill(
-                                        flight.hasShield
-                                            ? Icons.shield
-                                            : Icons.nightlight_outlined,
-                                        flight.hasShield
-                                            ? 'ঢাল প্রস্তুত'
-                                            : 'ঢাল ${flight.moonCharge}/${Flight.shieldCost}',
-                                      ),
-                                  ],
-                                  _Pill(
-                                    Icons.eco_outlined,
-                                    '${flight.featherBalance}',
-                                  ),
-                                ],
-                              ),
                             ),
                           ),
                           const SizedBox(width: 6),
+                          if (title && storyProgress > 0)
+                            circleButton(
+                              Icons.auto_stories_outlined,
+                              'গল্প আবার দেখুন',
+                              replayStory,
+                            ),
                           if (live)
                             circleButton(Icons.pause_rounded, 'বিরতি', pause)
                           else
@@ -650,7 +948,7 @@ class _SkyglideState extends State<Skyglide>
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               const Text(
-                                'ফোন কাত করে উড়ুন। গতি বাড়াতে স্ক্রিন চেপে ধরুন।',
+                                'মুকুটদুর্গে তোমার তিন ছানা। ওদের ডাকে পথ চিনে ফেরো।',
                                 textAlign: TextAlign.center,
                                 style: TextStyle(
                                   color: ivory,
@@ -665,9 +963,24 @@ class _SkyglideState extends State<Skyglide>
                                 Icons.flight_takeoff_rounded,
                                 () => start(useTouch: false),
                               ),
-                              secondary(
-                                'টেনে খেলুন',
-                                () => start(useTouch: true),
+                              Wrap(
+                                alignment: WrapAlignment.center,
+                                spacing: 16,
+                                children: [
+                                  secondary(
+                                    'টেনে খেলুন',
+                                    () => start(useTouch: true),
+                                  ),
+                                  secondary('পাখির বই', () {
+                                    Navigator.of(context).push(
+                                      MaterialPageRoute<void>(
+                                        builder: (_) => BirdBook(
+                                          discovered: discoveredBirds,
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                ],
                               ),
                             ],
                           ),
@@ -695,7 +1008,7 @@ class _SkyglideState extends State<Skyglide>
                       ),
                     ),
                   ),
-                if (stage == Stage.flying)
+                if (stage == Stage.flying && battle == null)
                   SafeArea(
                     child: Align(
                       alignment: Alignment.bottomCenter,
@@ -754,6 +1067,75 @@ class _SkyglideState extends State<Skyglide>
                       ),
                     ),
                   ),
+                if (stage == Stage.flying && battle != null) ...[
+                  if (battle.phase == FightPhase.intro ||
+                      (battle.phase == FightPhase.defeated && !recalling))
+                    Center(
+                      child: IgnorePointer(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: _Pill(
+                            battle.shielded ? Icons.shield : Icons.emoji_events,
+                            battle.shielded
+                                ? 'বস আসছে · ${battle.spec.title}\nআগুন ডিম নিজেই ছুটবে'
+                                : 'বস পরাজিত · +${battle.spec.reward} পালক${switch (memoryFor(battle.spec.number)) {
+                                    final memory? => '\n${memory.line}',
+                                    null => '',
+                                  }}',
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (recalling)
+                    Positioned.fill(
+                      child: ListenableBuilder(
+                        listenable: sceneTime,
+                        builder: (context, _) {
+                          final since = flight.age - battle.phaseAt;
+                          return since < memoryDelay
+                              ? Center(
+                                  child: IgnorePointer(
+                                    child: _Pill(
+                                      Icons.emoji_events,
+                                      'বস পরাজিত · +${battle.spec.reward} পালক',
+                                    ),
+                                  ),
+                                )
+                              : MemoryCard(
+                                  art: widget.art,
+                                  guardian: battle.spec.number,
+                                  time: since - memoryDelay,
+                                );
+                        },
+                      ),
+                    )
+                  else
+                    Positioned(
+                      right: 12,
+                      bottom: 12,
+                      child: SafeArea(
+                        child: ListenableBuilder(
+                          listenable: sceneTime,
+                          builder: (context, _) => Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (final type in [
+                                EggType.ice,
+                                EggType.bolt,
+                                EggType.bomb,
+                              ])
+                                _EggButton(
+                                  type,
+                                  battle,
+                                  widget.art.fightArt.eggs,
+                                  () => cast(type),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
                 if (stage == Stage.paused || stage == Stage.ended) ...[
                   const ColoredBox(color: Color(0x4d103a49)),
                   SafeArea(child: menuPanel()),
@@ -765,6 +1147,202 @@ class _SkyglideState extends State<Skyglide>
       ),
     );
   }
+}
+
+class _BossBar extends StatelessWidget {
+  const _BossBar(this.battle);
+  final BossFight battle;
+  @override
+  Widget build(BuildContext context) {
+    final accent = Color(battle.spec.kind.accent);
+    final title = battle.spec.title;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+      decoration: BoxDecoration(
+        color: deep.withValues(alpha: .90),
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: accent.withValues(alpha: .6)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: const TextStyle(
+                    color: ivory,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Semantics(
+                label: 'জীবন ${battle.hearts}/3',
+                child: Row(
+                  children: [
+                    for (var i = 0; i < 3; i++)
+                      Icon(
+                        i < battle.hearts
+                            ? Icons.favorite
+                            : Icons.favorite_border,
+                        color: i < battle.hearts
+                            ? const Color(0xffff9791)
+                            : ivory,
+                        size: 16,
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (battle.shielded)
+            Row(
+              children: [
+                Icon(Icons.shield_outlined, color: accent, size: 15),
+                const SizedBox(width: 5),
+                Flexible(
+                  child: Text(
+                    'বাচ্চা ${battle.killed}/${battle.spec.waveSize}',
+                    style: const TextStyle(color: ivory),
+                  ),
+                ),
+              ],
+            )
+          else ...[
+            const SizedBox(height: 3),
+            Semantics(
+              label: 'বসের শক্তি ${battle.hp}/${battle.spec.hp}',
+              child: Row(
+                children: [
+                  for (var i = 0; i < 10; i++)
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.only(right: 2),
+                        child: LinearProgressIndicator(
+                          value: (battle.hp / battle.spec.hp * 10 - i).clamp(
+                            0,
+                            1,
+                          ),
+                          color: accent,
+                          backgroundColor: Colors.white24,
+                          minHeight: 5,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            if (battle.enraged)
+              const Text('রাগী', style: TextStyle(color: Color(0xffffad92))),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _EggButton extends StatelessWidget {
+  const _EggButton(this.type, this.battle, this.sheet, this.cast);
+  final EggType type;
+  final BossFight battle;
+  final ui.Image? sheet;
+  final VoidCallback cast;
+  @override
+  Widget build(BuildContext context) {
+    final wait = battle.remaining(type), ready = battle.active && wait == 0;
+    final color = Color(type.accent);
+    return Semantics(
+      button: true,
+      enabled: ready,
+      onTap: ready ? cast : null,
+      label: type.title,
+      value: wait > 0 ? '${wait.ceil()} সেকেন্ড' : null,
+      child: ExcludeSemantics(
+        child: Padding(
+          padding: const EdgeInsets.only(left: 5),
+          child: Material(
+            color: deep.withValues(alpha: .93),
+            borderRadius: BorderRadius.circular(16),
+            child: InkWell(
+              onTap: ready ? cast : null,
+              borderRadius: BorderRadius.circular(16),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: 55,
+                  maxWidth: 55,
+                  minHeight: 66,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox.square(
+                      dimension: 34,
+                      child: Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          Opacity(
+                            opacity: ready ? 1 : .43,
+                            child: sheet == null
+                                ? Icon(switch (type) {
+                                    EggType.ice => Icons.ac_unit,
+                                    EggType.bolt => Icons.bolt,
+                                    EggType.bomb => Icons.brightness_7,
+                                    _ => Icons.local_fire_department,
+                                  }, color: color)
+                                : CustomPaint(painter: _EggIcon(sheet!, type)),
+                          ),
+                          if (wait > 0)
+                            CircularProgressIndicator(
+                              value: wait / type.cooldown,
+                              strokeWidth: 2.5,
+                              color: color,
+                            ),
+                          if (wait > 0)
+                            Center(
+                              child: Text(
+                                '${wait.ceil()}',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      type.title,
+                      style: const TextStyle(color: ivory, fontSize: 13),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EggIcon extends CustomPainter {
+  const _EggIcon(this.sheet, this.type);
+  final ui.Image sheet;
+  final EggType type;
+  @override
+  void paint(Canvas c, Size s) => drawAtlasCell(
+    c,
+    sheet,
+    4,
+    type.index,
+    Offset.zero & s,
+    Paint()..filterQuality = FilterQuality.medium,
+  );
+  @override
+  bool shouldRepaint(_EggIcon old) => old.sheet != sheet || old.type != type;
 }
 
 class _Pill extends StatelessWidget {

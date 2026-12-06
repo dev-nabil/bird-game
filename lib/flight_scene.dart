@@ -5,11 +5,59 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'courses.dart';
+import 'fight_scene.dart';
 import 'flight.dart';
 
+/// A single feather centred on the canvas origin, about `2 * unit` tall.
+void drawFeather(
+  Canvas c,
+  double unit, {
+  required Color fill,
+  required Color edge,
+  required Color quill,
+}) {
+  final p = Path()
+    ..moveTo(0, unit)
+    ..quadraticBezierTo(-unit * 1.02, 0, unit * .1, -unit * 1.2)
+    ..quadraticBezierTo(unit * .92, -unit * .22, unit * .36, unit * .14)
+    ..lineTo(unit * .13, unit * .13)
+    ..lineTo(unit * .21, unit * .38)
+    ..close();
+  c.drawPath(
+    p,
+    Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = unit * .24
+      ..strokeJoin = StrokeJoin.round
+      ..color = edge,
+  );
+  c.drawPath(p, Paint()..color = fill);
+  c.drawLine(
+    Offset(-unit * .1, unit * 1.15),
+    Offset(unit * .12, -unit * .67),
+    Paint()
+      ..strokeWidth = unit * .12
+      ..strokeCap = StrokeCap.round
+      ..color = quill,
+  );
+}
+
 class FlightArt {
-  FlightArt(this.valley, this.bird, this.column, this.moonValley, this.regions);
+  FlightArt(
+    this.valley,
+    this.bird,
+    this.column,
+    this.moonValley,
+    this.regions,
+    this.fightArt,
+    this.crown,
+    this.route,
+    this.family,
+    this.nest,
+  );
+  final FightArt fightArt;
   final ui.Image valley, bird, column, moonValley, regions;
+  final ui.Image crown, route, family, nest;
   static Future<FlightArt> load() async {
     Future<ui.Image> image(String name) async {
       final asset = await rootBundle.load('assets/flight/$name.webp');
@@ -24,9 +72,30 @@ class FlightArt {
     }
 
     final items = await Future.wait(
-      ['valley', 'bird', 'column', 'moon-valley', 'regions'].map(image),
+      [
+        'valley',
+        'bird',
+        'column',
+        'moon-valley',
+        'regions',
+        'story-crown',
+        'story-route',
+        'story-family',
+        'story-nest',
+      ].map(image),
     );
-    return FlightArt(items[0], items[1], items[2], items[3], items[4]);
+    return FlightArt(
+      items[0],
+      items[1],
+      items[2],
+      items[3],
+      items[4],
+      await FightArt.load(image),
+      items[5],
+      items[6],
+      items[7],
+      items[8],
+    );
   }
 
   void dispose() {
@@ -35,6 +104,11 @@ class FlightArt {
     column.dispose();
     moonValley.dispose();
     regions.dispose();
+    fightArt.dispose();
+    crown.dispose();
+    route.dispose();
+    family.dispose();
+    nest.dispose();
   }
 }
 
@@ -96,32 +170,12 @@ class FlightScene extends CustomPainter {
       unit * 1.13,
       Paint()..color = moon ? const Color(0x5579efff) : const Color(0x30ffed9c),
     );
-    final p = Path()
-      ..moveTo(0, unit)
-      ..quadraticBezierTo(-unit * 1.02, 0, unit * .1, -unit * 1.2)
-      ..quadraticBezierTo(unit * .92, -unit * .22, unit * .36, unit * .14)
-      ..lineTo(unit * .13, unit * .13)
-      ..lineTo(unit * .21, unit * .38)
-      ..close();
-    c.drawPath(
-      p,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = unit * .24
-        ..strokeJoin = StrokeJoin.round
-        ..color = moon ? const Color(0xff16465e) : const Color(0xff7d5226),
-    );
-    c.drawPath(
-      p,
-      Paint()..color = moon ? const Color(0xffb4ffff) : const Color(0xffffdc6a),
-    );
-    c.drawLine(
-      Offset(-unit * .1, unit * 1.15),
-      Offset(unit * .12, -unit * .67),
-      Paint()
-        ..strokeWidth = unit * .12
-        ..strokeCap = StrokeCap.round
-        ..color = moon ? const Color(0xff4597ac) : const Color(0xffae712c),
+    drawFeather(
+      c,
+      unit,
+      fill: moon ? const Color(0xffb4ffff) : const Color(0xffffdc6a),
+      edge: moon ? const Color(0xff16465e) : const Color(0xff7d5226),
+      quill: moon ? const Color(0xff4597ac) : const Color(0xffae712c),
     );
     c.restore();
   }
@@ -348,6 +402,10 @@ class FlightScene extends CustomPainter {
         Paint()..color = const Color(0x94fff3b6),
       );
     }
+    final battle = lobby ? null : flight.fight;
+    if (battle != null) {
+      paintFight(c, size, battle, art.fightArt, flight.age, t);
+    }
     final x = lobby ? w * .49 : w * Flight.birdX;
     final y = lobby ? h * (.455 + .012 * math.sin(t * 2.0)) : h * flight.y;
     final birdW = lobby ? math.min(w * .54, h * .29) : w * .164;
@@ -415,7 +473,13 @@ class FlightScene extends CustomPainter {
       atlas,
       Rect.fromLTWH(frame * cell, 0, cell, atlas.height.toDouble()),
       Rect.fromLTWH(-birdW * anchorX, -birdW * .565, birdW, birdW),
-      imagePaint,
+      battle != null &&
+              flight.age < battle.invulnerableUntil &&
+              (flight.age * 12).floor().isOdd
+          ? (Paint()
+              ..filterQuality = FilterQuality.medium
+              ..color = Colors.white.withValues(alpha: .28))
+          : imagePaint,
     );
     c.restore();
     final since = flight.age - flight.lastPass;

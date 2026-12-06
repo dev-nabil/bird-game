@@ -5,7 +5,7 @@ import 'package:skyglide/flight.dart';
 
 void main() {
   test('the night chapter starts at gate 70 and alternates new moving and resting gates', () {
-    final f = Flight(random: math.Random(37));
+    final f = Flight(random: math.Random(37), bosses: false);
     Gate? previousSpawn;
     var moving = 0, staticAfterMoving = 0;
     for (var i = 0; i < 18000 && f.score < 120; i++) {
@@ -45,7 +45,7 @@ void main() {
   });
 
   test('feathers charge one shield, protect the whole struck gate, and reset on retry', () {
-    final f = Flight()..score = 69;
+    final f = Flight(bosses: false)..score = 69;
     Gate present(double x, double center) {
       final gate = Gate(x, center, .22);
       f.gates

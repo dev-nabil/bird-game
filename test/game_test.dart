@@ -25,6 +25,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Skyglide(
+            storyProgress: 1,
             art: art,
             samples: motion.stream,
             best: 0,
@@ -89,6 +90,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Skyglide(
+            storyProgress: 1,
             art: art,
             samples: const Stream.empty(),
             best: 0,
@@ -103,7 +105,7 @@ void main() {
           .map((w) => w.painter)
           .whereType<FlightScene>()
           .single;
-      final f = scene.flight;
+      final f = scene.flight..bosses = false;
       final drag = await tester.startGesture(const Offset(100, 420));
       for (var frame = 0; frame < 1600 && f.score < 70 && !f.crashed; frame++) {
         await drag.moveTo(
@@ -151,6 +153,7 @@ void main() {
       await tester.pumpWidget(
         MaterialApp(
           home: Skyglide(
+            storyProgress: 1,
             art: art,
             samples: motion.stream,
             best: 0,
@@ -217,4 +220,57 @@ void main() {
       messenger.setMockMethodCallHandler(gameChannel, null);
     },
   );
+  testWidgets('pausing keeps the record after returning home', (tester) async {
+    tester.view.physicalSize = const Size(390, 840);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final art = (await tester.runAsync(FlightArt.load))!;
+    final calls = <String>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(gameChannel, (call) async {
+      calls.add('${call.method}=${call.arguments}');
+      return null;
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Skyglide(
+          storyProgress: 1,
+          art: art,
+          samples: const Stream.empty(),
+          best: 0,
+          sound: true,
+        ),
+      ),
+    );
+    await tester.tap(find.text('টেনে খেলুন'));
+    await tester.pump();
+    final f = tester
+        .widgetList<CustomPaint>(find.byType(CustomPaint))
+        .map((w) => w.painter)
+        .whereType<FlightScene>()
+        .single
+        .flight;
+    final drag = await tester.startGesture(const Offset(100, 420));
+    for (var frame = 0; frame < 200 && f.score < 3 && !f.crashed; frame++) {
+      await drag.moveTo(
+        Offset(100, 840 * f.gates.firstWhere((g) => !g.passed).center),
+      );
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+    await drag.up();
+    expect(f.score, 3);
+    expect(calls.where((c) => c.startsWith('best=')), isEmpty);
+    await tester.tap(find.byTooltip('বিরতি'));
+    await tester.pump();
+    expect(find.text('উড়ানে বিরতি'), findsOneWidget);
+    expect(calls, contains('best=3'));
+    await tester.tap(find.text('শুরুতে ফিরুন'));
+    await tester.pump();
+    expect(find.text('সেরা  3'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    art.dispose();
+    messenger.setMockMethodCallHandler(gameChannel, null);
+  });
 }

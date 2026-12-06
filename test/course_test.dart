@@ -66,7 +66,8 @@ void main() {
   test('a continuous flight can follow all fifteen courses at cruise and full boost', () {
     for (final held in [false, true]) {
       for (var seed = 0; seed < 4; seed++) {
-        final f = Flight(random: math.Random(seed))..boostHeld = held;
+        final f = Flight(random: math.Random(seed), bosses: false)
+          ..boostHeld = held;
         final visited = <Course>{}, finaleStyles = <GateStyle>{};
         for (
           var frame = 0;
